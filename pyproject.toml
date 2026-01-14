@@ -1,0 +1,51 @@
+[project]
+name = "OmniRealtimeServe"
+version = "0.1.0"
+description = "OmniRealtimeServe"
+readme = "README.md"
+requires-python = ">=3.10,<3.11"
+dependencies = [
+    # HuggingFace
+    "huggingface-hub==0.34.4",
+    "transformers==4.52.4",
+    "safetensors==0.4.5",
+    "accelerate==1.8.1",
+    # Audio processing
+    "librosa==0.10.2",
+    "soundfile==0.13.1",
+    "numpy==1.26.4",
+    "einops>=0.6.1",
+    # Audio decoder (BigVGAN)
+    "pydub>=0.25.1",
+    "boto3==1.40.75",
+    # server
+    "fastapi==0.115.2",
+    "pydantic==2.12.5",
+    "pydantic-settings>=2.12.0",
+    "python-dotenv==1.2.1",
+    "websockets>=16.0",
+    "uvicorn>=0.40.0",
+]
+
+
+[project.optional-dependencies]
+torch = [
+  "torch==2.9.0",
+  "torchaudio==2.9.0"
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*", "model*", "encoder*"]
+exclude = ["hf_cache*", "notebooks*", "tests*"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP"]
+ignore = ["E501"]
+exclude = [".venv", "notebooks", "*.ipynb"]

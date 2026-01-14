@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Realtime S2S WebSocket Client</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: "SF Mono", ui-monospace, Menlo, Consolas, "Liberation Mono", monospace;
+      }
+      body {
+        margin: 24px;
+      }
+      label {
+        display: inline-block;
+        width: 110px;
+      }
+      input, select, button {
+        margin: 4px 0;
+        padding: 6px 8px;
+        font: inherit;
+      }
+      button {
+        cursor: pointer;
+      }
+      #log {
+        margin-top: 12px;
+        padding: 10px;
+        border: 1px solid #ddd;
+        height: 220px;
+        overflow: auto;
+        white-space: pre-wrap;
+        background: #fafafa;
+      }
+      .row {
+        margin-bottom: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Realtime S2S WebSocket Client</h1>
+    <div class="row">
+      <label for="wsUrl">WS URL</label>
+      <input id="wsUrl" size="40" value="ws://localhost:8000/ws">
+    </div>
+    <div class="row">
+      <label for="instructions">Instructions</label>
+      <input id="instructions" size="40" placeholder="optional">
+    </div>
+    <div class="row">
+      <label for="voice">Voice</label>
+      <select id="voice">
+        <option value="fkms" selected>fkms</option>
+        <option value="mhwj">mhwj</option>
+      </select>
+    </div>
+    <div class="row">
+      <button id="connectBtn">Connect</button>
+      <button id="disconnectBtn" disabled>Disconnect</button>
+      <button id="startMicBtn" disabled>Start Mic</button>
+      <button id="stopMicBtn" disabled>Stop Mic</button>
+    </div>
+    <div class="row">
+      <strong>Status:</strong> <span id="status">idle</span>
+    </div>
+    <div id="log"></div>
+
+    <script>
+      const statusEl = document.getElementById("status");
+      const logEl = document.getElementById("log");
+      const wsUrlEl = document.getElementById("wsUrl");
+      const instructionsEl = document.getElementById("instructions");
+      const voiceEl = document.getElementById("voice");
+      const connectBtn = document.getElementById("connectBtn");
+      const disconnectBtn = document.getElementById("disconnectBtn");
+      const startMicBtn = document.getElementById("startMicBtn");
+      const stopMicBtn = document.getElementById("stopMicBtn");
+
+      const INPUT_SAMPLE_RATE = 16000;
+      const OUTPUT_SAMPLE_RATE = 24000;
+      const INPUT_CHUNK_SAMPLES = 320;
+      const INPUT_CHUNK_MS = 20;
+
+      let ws = null;
+      let sessionId = null;
+      let sessionReady = false;
+      let micStream = null;
+      let micContext = null;
+      let micSource = null;
+      let micProcessor = null;
+      let micGain = null;
+      let inputQueue = [];
+      let isMicActive = false;
+
+      let outputContext = null;
+      let playbackTime = 0;
+
+      function log(message) {
+        logEl.textContent += message + "\n";
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+
+      function setStatus(text) {
+        statusEl.textContent = text;
+      }
+
+      function uuidv4() {
+        return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+          const r = (crypto.getRandomValues(new Uint8Array(1))[0] & 15) >> 0;
+          const v = c === "x" ? r : (r & 3) | 8;
+          return v.toString(16);
+        });
+      }
+
+      function base64ToInt16(b64) {
+        const binary = atob(b64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        return new Int16Array(bytes.buffer);
+      }
+
+      function int16ToBase64(int16) {
+        const bytes = new Uint8Array(int16.buffer, int16.byteOffset, int16.byteLength);
+        let binary = "";
+        for (let i = 0; i < bytes.length; i++) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        return btoa(binary);
+      }
+
+      function resampleBuffer(buffer, sampleRate, outSampleRate) {
+        if (outSampleRate === sampleRate) {
+          return buffer;
+        }
+        const ratio = sampleRate / outSampleRate;
+        const newLength = Math.round(buffer.length / ratio);
+        const result = new Float32Array(newLength);
+        for (let i = 0; i < newLength; i++) {
+          const pos = i * ratio;
+          const left = Math.floor(pos);
+          const right = Math.min(left + 1, buffer.length - 1);
+          const frac = pos - left;
+          result[i] = buffer[left] + (buffer[right] - buffer[left]) * frac;
+        }
+        return result;
+      }
+
+      function floatTo16BitPCM(float32) {
+        const out = new Int16Array(float32.length);
+        for (let i = 0; i < float32.length; i++) {
+          const s = Math.max(-1, Math.min(1, float32[i]));
+          out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+        }
+        return out;
+      }
+
+      function int16ToFloat32(int16) {
+        const out = new Float32Array(int16.length);
+        for (let i = 0; i < int16.length; i++) {
+          out[i] = int16[i] / 0x8000;
+        }
+        return out;
+      }
+
+      function enqueueInput(int16) {
+        for (let i = 0; i < int16.length; i++) {
+          inputQueue.push(int16[i]);
+        }
+        while (inputQueue.length >= INPUT_CHUNK_SAMPLES) {
+          const chunk = new Int16Array(inputQueue.slice(0, INPUT_CHUNK_SAMPLES));
+          inputQueue = inputQueue.slice(INPUT_CHUNK_SAMPLES);
+          sendAudioChunk(chunk);
+        }
+      }
+
+      function ensureOutputContext() {
+        if (!outputContext) {
+          outputContext = new (window.AudioContext || window.webkitAudioContext)({
+            sampleRate: OUTPUT_SAMPLE_RATE,
+          });
+        }
+        if (outputContext.state === "suspended") {
+          outputContext.resume();
+        }
+      }
+
+      function schedulePlayback(pcm16, inputSampleRate) {
+        ensureOutputContext();
+        let float32 = int16ToFloat32(pcm16);
+        if (outputContext.sampleRate !== inputSampleRate) {
+          float32 = resampleBuffer(float32, inputSampleRate, outputContext.sampleRate);
+        }
+        const buffer = outputContext.createBuffer(1, float32.length, outputContext.sampleRate);
+        buffer.copyToChannel(float32, 0);
+        const source = outputContext.createBufferSource();
+        source.buffer = buffer;
+        source.connect(outputContext.destination);
+        if (playbackTime < outputContext.currentTime + 0.05) {
+          playbackTime = outputContext.currentTime + 0.05;
+        }
+        source.start(playbackTime);
+        playbackTime += buffer.duration;
+      }
+
+      function sendEvent(type, payload) {
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        ws.send(JSON.stringify({
+          type,
+          event_id: uuidv4(),
+          payload,
+        }));
+      }
+
+      function sendSessionUpdate() {
+        const instructions = instructionsEl.value.trim();
+        const voice = voiceEl.value;
+        const payload = {
+          input_audio_format: {
+            type: "pcm16",
+            sample_rate_hz: INPUT_SAMPLE_RATE,
+            channels: 1,
+          },
+          output_audio_format: {
+            type: "pcm16",
+            sample_rate_hz: OUTPUT_SAMPLE_RATE,
+            channels: 1,
+          },
+          instructions: instructions || undefined,
+          voice,
+        };
+        sendEvent("session.update", payload);
+      }
+
+      function sendAudioChunk(int16) {
+        const audioB64 = int16ToBase64(int16);
+        sendEvent("input_audio_buffer.append", {
+          audio: audioB64,
+          chunk_ms: INPUT_CHUNK_MS,
+        });
+      }
+
+      async function startMic() {
+        if (isMicActive) {
+          return;
+        }
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          log("WebSocket not connected.");
+          return;
+        }
+        if (!sessionReady) {
+          log("Session not ready yet.");
+          return;
+        }
+        try {
+          micStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              channelCount: 1,
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+          micContext = new (window.AudioContext || window.webkitAudioContext)();
+          if (micContext.state === "suspended") {
+            await micContext.resume();
+          }
+          micSource = micContext.createMediaStreamSource(micStream);
+          micProcessor = micContext.createScriptProcessor(4096, 1, 1);
+          micGain = micContext.createGain();
+          micGain.gain.value = 0;
+
+          micProcessor.onaudioprocess = (event) => {
+            if (!isMicActive) {
+              return;
+            }
+            const input = event.inputBuffer.getChannelData(0);
+            const resampled = resampleBuffer(input, micContext.sampleRate, INPUT_SAMPLE_RATE);
+            const pcm16 = floatTo16BitPCM(resampled);
+            enqueueInput(pcm16);
+          };
+
+          micSource.connect(micProcessor);
+          micProcessor.connect(micGain);
+          micGain.connect(micContext.destination);
+
+          isMicActive = true;
+          startMicBtn.disabled = true;
+          stopMicBtn.disabled = false;
+          log("Mic started.");
+        } catch (err) {
+          log("Mic error: " + err.message);
+        }
+      }
+
+      function stopMic() {
+        if (!isMicActive) {
+          return;
+        }
+        isMicActive = false;
+        inputQueue = [];
+        if (micProcessor) {
+          micProcessor.disconnect();
+          micProcessor = null;
+        }
+        if (micSource) {
+          micSource.disconnect();
+          micSource = null;
+        }
+        if (micGain) {
+          micGain.disconnect();
+          micGain = null;
+        }
+        if (micStream) {
+          micStream.getTracks().forEach((track) => track.stop());
+          micStream = null;
+        }
+        if (micContext) {
+          micContext.close();
+          micContext = null;
+        }
+        const canStart = ws && ws.readyState === WebSocket.OPEN;
+        startMicBtn.disabled = !canStart;
+        stopMicBtn.disabled = true;
+        log("Mic stopped.");
+      }
+
+      function connect() {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          return;
+        }
+        ensureOutputContext();
+        ws = new WebSocket(wsUrlEl.value.trim());
+        ws.onopen = () => {
+          setStatus("connected");
+          connectBtn.disabled = true;
+          disconnectBtn.disabled = false;
+          startMicBtn.disabled = true;
+          log("WebSocket connected.");
+        };
+        ws.onclose = () => {
+          setStatus("disconnected");
+          connectBtn.disabled = false;
+          disconnectBtn.disabled = true;
+          startMicBtn.disabled = true;
+          stopMicBtn.disabled = true;
+          sessionId = null;
+          sessionReady = false;
+          stopMic();
+          log("WebSocket closed.");
+        };
+        ws.onerror = (err) => {
+          log("WebSocket error.");
+          console.error(err);
+        };
+        ws.onmessage = (event) => {
+          let msg;
+          try {
+            msg = JSON.parse(event.data);
+          } catch (err) {
+            log("Non-JSON message received.");
+            return;
+          }
+          const type = msg.type;
+          if (type === "session.created") {
+            sessionId = msg.payload.session_id;
+            log("Session created: " + sessionId);
+            sessionReady = true;
+            startMicBtn.disabled = false;
+            sendSessionUpdate();
+          } else if (type === "session.updated") {
+            log("Session updated.");
+          } else if (type === "response.created") {
+            playbackTime = outputContext ? outputContext.currentTime + 0.05 : 0;
+          } else if (type === "response.output_audio.delta") {
+            const pcm16 = base64ToInt16(msg.payload.audio);
+            schedulePlayback(pcm16, OUTPUT_SAMPLE_RATE);
+          } else if (type === "response.output_audio.done") {
+            log("Output audio done.");
+          } else if (type === "error") {
+            log("Error: " + msg.payload.code + " - " + msg.payload.message);
+          }
+        };
+      }
+
+      function disconnect() {
+        if (ws) {
+          ws.close();
+        }
+      }
+
+      connectBtn.addEventListener("click", connect);
+      disconnectBtn.addEventListener("click", disconnect);
+      startMicBtn.addEventListener("click", startMic);
+      stopMicBtn.addEventListener("click", stopMic);
+    </script>
+  </body>
+</html>
