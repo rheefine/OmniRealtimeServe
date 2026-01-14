@@ -101,4 +101,4 @@ Environment variables use the `S2S_` prefix (see `app/config.py`). Common option
 
 ## Reference
 
-https://github.com/NAVER-Cloud-HyperCLOVA-X/OmniServe
+[OmniServe](https://github.com/NAVER-Cloud-HyperCLOVA-X/OmniServe)
